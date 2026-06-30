@@ -1,0 +1,430 @@
+// Prisma schema - Click & Collect Épiceries Africaines Lyon
+// PostgreSQL pour production (Vercel + Supabase/Neon)
+
+generator client {
+  provider = "prisma-client-js"
+  binaryTargets = ["native", "rhel-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// UTILISATEURS (clients + commerçants + admins)
+// ============================================================
+model User {
+  id        String   @id @default(cuid())
+  email     String   @unique
+  phone     String?
+  fullName  String?
+  role      String   @default("client") // client | merchant | admin
+  avatarUrl String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  ownedStores Store[]      @relation("OwnedStores")
+  orders      Order[]
+  reviews     Review[]
+  favorites   Favorite[]
+  notificationsReceived Notification[] @relation("NotificationRecipient")
+  notificationsTriggered Notification[] @relation("NotificationTrigger")
+  auditLogs   AuditLog[]  @relation("AuditAdmin")
+  tickets     SupportTicket[] @relation("TicketUser")
+}
+
+// ============================================================
+// MAGASINS
+// ============================================================
+model Store {
+  id           String   @id @default(cuid())
+  name         String
+  slug         String   @unique
+  description  String
+  address      String
+  city         String
+  postalCode   String
+  latitude     Float
+  longitude    Float
+  phone        String
+  whatsapp     String?
+  logoUrl      String?
+  coverUrl     String?
+  rating       Float    @default(0)
+  reviewsCount Int      @default(0)
+  isOpen       Boolean  @default(true)
+  ownerId      String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  owner    User       @relation("OwnedStores", fields: [ownerId], references: [id])
+  products Product[]
+  orders   Order[]
+  stockMovements StockMovement[]
+  notifications Notification[]
+  promotions Promotion[]
+  hours    StoreHour[]
+}
+
+model StoreHour {
+  id        String  @id @default(cuid())
+  storeId   String
+  dayOfWeek Int     // 0 = dimanche, 1 = lundi, ...
+  openTime  String  // "09:00"
+  closeTime String  // "20:00"
+  closed    Boolean @default(false)
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@index([storeId])
+}
+
+// ============================================================
+// CATALOGUE
+// ============================================================
+model Category {
+  id          String    @id @default(cuid())
+  name        String
+  slug        String    @unique
+  iconUrl     String?
+  color       String?
+  parentId    String?
+  parent      Category? @relation("CategoryTree", fields: [parentId], references: [id])
+  children    Category[] @relation("CategoryTree")
+  products    Product[]
+  createdAt   DateTime  @default(now())
+}
+
+model Product {
+  id          String   @id @default(cuid())
+  name        String
+  slug        String   @unique
+  description String
+  priceCents  Int
+  oldPriceCents Int?
+  unit        String   // kg, pièce, L, pack
+  stock       Int      @default(0)
+  lowStockThreshold Int @default(5)
+  barreCode   String?
+  imageUrl    String?
+  isActive    Boolean  @default(true)
+  isPromo     Boolean  @default(false)
+  isFeatured  Boolean  @default(false)
+  storeId     String
+  categoryId  String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  store      Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  category   Category  @relation(fields: [categoryId], references: [id])
+  orderItems OrderItem[]
+  reviews    Review[]
+  favorites  Favorite[]
+  stockMovements StockMovement[]
+  promotions  Promotion[]
+  stockPredictions StockPrediction[]
+
+  @@index([storeId])
+  @@index([categoryId])
+  @@index([isPromo])
+  @@index([isFeatured])
+}
+
+// ============================================================
+// MOUVEMENTS DE STOCK (audit trail complet)
+// ============================================================
+model StockMovement {
+  id          String   @id @default(cuid())
+  productId   String
+  storeId     String
+  // Type de mouvement
+  type        String
+  // order_sale        : vente (décrément auto à la commande)
+  // order_cancel      : annulation commande (incrément auto)
+  // restock           : réappro manuel (+)
+  // loss              : perte/casse (-)
+  // adjustment        : ajustement manuel (±)
+  // correction        : correction d'inventaire (set)
+  // initial           : stock initial
+  quantityChange Int    // négatif pour sortie, positif pour entrée
+  previousStock Int    // stock avant mouvement
+  newStock      Int    // stock après mouvement
+  reason      String?  // raison (libre)
+  orderId     String?  // si lié à une commande
+  userId      String?  // utilisateur commerçant qui a fait l'action
+  createdAt   DateTime @default(now())
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  store   Store   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+  @@index([storeId])
+  @@index([type])
+  @@index([createdAt])
+}
+
+// ============================================================
+// COMMANDES
+// ============================================================
+model Order {
+  id              String   @id @default(cuid())
+  orderNumber     String   @unique
+  userId          String
+  storeId         String
+  status          String   @default("pending")
+  // pending | accepted | preparing | ready | delivered | cancelled | no_show
+  subtotalCents   Int
+  discountCents   Int      @default(0)
+  commissionCents Int      @default(0)
+  totalCents      Int
+  paymentMethod   String   @default("stripe")
+  // stripe | apple_pay | google_pay | on_place
+  paymentStatus   String   @default("pending")
+  // pending | requires_capture | captured | refunded | failed
+  qrCodeSecret    String
+  notesClient     String?
+  notesMerchant   String?
+  pickupSlotStart DateTime
+  pickupSlotEnd   DateTime
+  acceptedAt      DateTime?
+  readyAt         DateTime?
+  deliveredAt     DateTime?
+  cancelledAt     DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  user      User         @relation(fields: [userId], references: [id])
+  store     Store        @relation(fields: [storeId], references: [id])
+  items     OrderItem[]
+  history   OrderStatusHistory[]
+
+  @@index([userId])
+  @@index([storeId])
+  @@index([status])
+}
+
+model OrderItem {
+  id           String  @id @default(cuid())
+  orderId      String
+  productId    String
+  quantity     Int
+  unitPriceCents Int
+  totalCents   Int
+
+  order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id])
+
+  @@index([orderId])
+}
+
+model OrderStatusHistory {
+  id        String   @id @default(cuid())
+  orderId   String
+  status    String
+  note      String?
+  createdAt DateTime @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+}
+
+// ============================================================
+// MARKETING
+// ============================================================
+model Review {
+  id        String   @id @default(cuid())
+  userId    String
+  productId String?
+  storeId   String?
+  rating    Int      // 1-5
+  comment   String?
+  createdAt DateTime @default(now())
+
+  user    User     @relation(fields: [userId], references: [id])
+  product Product? @relation(fields: [productId], references: [id])
+
+  @@index([productId])
+  @@index([storeId])
+}
+
+model Favorite {
+  id        String   @id @default(cuid())
+  userId    String
+  productId String?
+  storeId   String?
+  createdAt DateTime @default(now())
+
+  user    User     @relation(fields: [userId], references: [id])
+  product Product? @relation(fields: [productId], references: [id])
+
+  @@unique([userId, productId])
+  @@unique([userId, storeId])
+}
+
+// ============================================================
+// NOTIFICATIONS (temps réel commerçant + client + admin)
+// ============================================================
+model Notification {
+  id          String   @id @default(cuid())
+  // Destinataire
+  recipientId String   // user id du destinataire
+  recipient   User     @relation("NotificationRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  // Émetteur (optionnel, peut être système)
+  triggeredById String?
+  triggeredBy User?    @relation("NotificationTrigger", fields: [triggeredById], references: [id])
+  // Contexte magasin (pour filtrer par magasin commerçant)
+  storeId     String?
+  store       Store?   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  // Type de notification
+  type        String
+  // new_order, order_accepted, order_ready, order_delivered, order_cancelled,
+  // low_stock, out_of_stock, new_review, new_store_subscription, payment_received,
+  // system_message, promotion_created
+  title       String
+  message     String
+  // Lien optionnel (orderId, productId, etc.)
+  linkType    String?  // order | product | store | stats
+  linkId      String?
+  // Métadonnées
+  priority    String   @default("normal") // low | normal | high | urgent
+  isRead      Boolean  @default(false)
+  readAt      DateTime?
+  // Données additionnelles (JSON)
+  metadata    String?
+  createdAt   DateTime @default(now())
+
+  @@index([recipientId, isRead])
+  @@index([recipientId, createdAt])
+  @@index([storeId])
+  @@index([type])
+}
+
+// ============================================================
+// PROMOTIONS (commerçant - ciblage produit/catégorie/période)
+// ============================================================
+model Promotion {
+  id            String   @id @default(cuid())
+  storeId       String
+  store         Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  name          String
+  description   String?
+  // Type de remise
+  type          String   // percent | fixed | product_free
+  value         Float    // % ou montant en cents selon type
+  // Ciblage
+  targetType    String   // all | product | category
+  productId     String?
+  product       Product? @relation(fields: [productId], references: [id], onDelete: Cascade)
+  categoryId    String?
+  // Période
+  startsAt      DateTime
+  endsAt        DateTime
+  // Limites
+  maxUsages     Int      @default(0) // 0 = illimité
+  usagesCount   Int      @default(0)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  usages        PromotionUsage[]
+
+  @@index([storeId])
+  @@index([isActive])
+  @@index([startsAt, endsAt])
+}
+
+model PromotionUsage {
+  id           String   @id @default(cuid())
+  promotionId  String
+  promotion    Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  orderId      String
+  userId       String
+  discountCents Int
+  createdAt    DateTime @default(now())
+
+  @@index([promotionId])
+}
+
+// ============================================================
+// AUDIT LOG (admin - traçabilité actions)
+// ============================================================
+model AuditLog {
+  id          String   @id @default(cuid())
+  adminId     String
+  admin       User     @relation("AuditAdmin", fields: [adminId], references: [id], onDelete: Cascade)
+  action      String   // store_validate, store_suspend, user_role_change, user_delete, etc.
+  targetType  String   // store | user | order | category | promotion | system
+  targetId    String?
+  description String
+  metadata    String?  // JSON
+  ipAddress   String?
+  createdAt   DateTime @default(now())
+
+  @@index([adminId])
+  @@index([action])
+  @@index([createdAt])
+}
+
+// ============================================================
+// SUPPORT TICKETS (client → admin)
+// ============================================================
+model SupportTicket {
+  id          String   @id @default(cuid())
+  // Demandeur
+  userId      String
+  user        User     @relation("TicketUser", fields: [userId], references: [id], onDelete: Cascade)
+  // Catégorie
+  category    String   // order | product | payment | account | bug | other
+  priority    String   @default("normal") // low | normal | high | urgent
+  subject     String
+  message     String
+  // Contexte optionnel
+  orderId     String?
+  storeId     String?
+  // Statut
+  status      String   @default("open") // open | in_progress | resolved | closed
+  assignedTo  String?
+  // Réponses
+  replies     TicketReply[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([userId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model TicketReply {
+  id          String   @id @default(cuid())
+  ticketId    String
+  ticket      SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  authorId    String
+  authorRole  String   // client | admin
+  message     String
+  createdAt   DateTime @default(now())
+
+  @@index([ticketId])
+}
+
+// ============================================================
+// STOCK PREDICTIONS (IA - prédictions rupture)
+// ============================================================
+model StockPrediction {
+  id           String   @id @default(cuid())
+  productId    String
+  product      Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  storeId      String
+  // Prédiction
+  dailyConsumption   Float   // moyenne ventes/jour
+  daysUntilStockout  Int     // jours avant rupture estimée
+  predictedStockoutDate DateTime?
+  confidenceScore    Float   // 0-1
+  recommendation     String  // restock_now | monitor | ok
+  createdAt          DateTime @default(now())
+
+  @@index([productId])
+  @@index([storeId])
+  @@index([createdAt])
+}
